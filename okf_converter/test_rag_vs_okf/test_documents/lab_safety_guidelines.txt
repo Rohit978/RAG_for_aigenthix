@@ -1,0 +1,16 @@
+---
+type: guidelines
+title: General Lab Safety Guidelines
+description: Rules, opening hours, and security coordinates for computing labs.
+tags: [guidelines, lab, security]
+timestamp: 2026-07-01
+---
+
+# Campus Lab Safety Rules
+
+All computer and engineering labs must follow these campus safety rules.
+
+*   **Security Office Location:** Academic Block 1, Room 101.
+*   **Security Coordinates:** Latitude: `28.61600`, Longitude: `77.36000`
+*   **Operating Hours:** Standard computer labs are open from 8:00 AM to 10:00 PM.
+*   **Emergency Contact:** Extension 911 from any internal lab phone.

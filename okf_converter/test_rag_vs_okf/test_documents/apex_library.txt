@@ -1,0 +1,16 @@
+---
+type: library_details
+title: Apex Library Details & Coordinates
+description: Operating hours and coordinates for the central campus library.
+tags: [library, venue, coordinates]
+timestamp: 2026-07-01
+---
+
+# Apex Library Information
+
+The Apex Library is the central library of ABC University.
+
+*   **Location:** Academic Block 1, Ground Floor.
+*   **Coordinates:** Latitude: `28.61460`, Longitude: `77.35820`
+*   **Operating Hours:** 9:00 AM - 8:00 PM.
+*   **Events:** It hosts the annual book exhibition, coding workshops, and quiet study sessions.

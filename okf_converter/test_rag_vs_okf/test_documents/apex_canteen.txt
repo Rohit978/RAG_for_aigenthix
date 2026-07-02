@@ -1,0 +1,16 @@
+---
+type: dining_venue
+title: Apex Canteen Details & Coordinates
+description: Information, operating hours, and location coordinates for the canteen.
+tags: [canteen, venue, coordinates]
+timestamp: 2026-07-01
+---
+
+# Apex Canteen Information
+
+The Apex Canteen is the main dining venue on campus.
+
+*   **Location:** Adjacent to Academic Block 3, Ground Floor.
+*   **Coordinates:** Latitude: `28.61500`, Longitude: `77.35880`
+*   **Operating Hours:** 8:00 AM - 9:00 PM.
+*   **Menu Specials:** Offers snacks, lunches, and beverages.

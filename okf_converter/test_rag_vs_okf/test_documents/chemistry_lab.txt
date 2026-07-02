@@ -1,0 +1,16 @@
+---
+type: lab_details
+title: Chemistry Lab Location & Details
+description: Details of the university chemistry laboratory.
+tags: [lab, venue, coordinates]
+timestamp: 2026-07-01
+---
+
+# Chemistry Lab Details
+
+The Chemistry Lab hosts undergraduate experiments and research.
+
+*   **Location:** Science Block, 3rd Floor, Room 302.
+*   **Coordinates:** Latitude: `28.61350`, Longitude: `77.35700`
+*   **Operating Hours:** 9:00 AM - 5:00 PM.
+*   **Access:** Open only to students with active lab courses.

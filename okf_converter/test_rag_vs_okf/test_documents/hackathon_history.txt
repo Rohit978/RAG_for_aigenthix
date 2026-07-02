@@ -1,0 +1,17 @@
+---
+type: historical_event
+title: Campus Hackathon History
+description: Retrospective details and coordinates of past annual hackathons.
+tags: [hackathon, history, coordinates]
+timestamp: 2026-07-01
+---
+
+# Campus Hackathon History
+
+The Annual Campus Hackathon has a rich history of fostering tech talent.
+
+*   **2025 Event Venue:** Main Seminar Hall, Academic Block 2.
+*   **2025 Coordinates:** Latitude: `28.61100`, Longitude: `77.35500`
+*   **2025 Winner:** Team ByteBasher.
+*   **2024 Event Venue:** Campus Gymnasium.
+*   **2024 Coordinates:** Latitude: `28.61250`, Longitude: `77.35620`

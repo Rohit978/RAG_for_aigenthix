@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+
+# RAG Data Cache & DB
+data/vectors_matrix.npy
+data/chunks_list.json
+data/embedding_cache.json
+data/source_manifest.json
+data/chroma_db/
+
+# IDE Customizations
+.agents/
+.gemini/
