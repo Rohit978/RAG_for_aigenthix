@@ -1,10 +1,9 @@
 import urllib.request
 import json
 import os
-import math
+import tempfile
 import hashlib
 import atexit
-import tempfile
 import logging
 from pathlib import Path
 import numpy as np
@@ -15,7 +14,6 @@ logger = logging.getLogger("receptionist.rag")
 
 _MAX_CACHE_BYTES = 50 * 1024 * 1024
 
-
 class RAGEngine:
     def __init__(self):
         self.cache_path = config.EMBEDDING_CACHE_PATH
@@ -23,37 +21,33 @@ class RAGEngine:
         self.chunks_cache_path = config.CHUNKS_CACHE_PATH
         self.manifest_path = config.SOURCE_MANIFEST_PATH
         self.documents_dir = config.DOCUMENTS_DIR
-        self.api_key = config.OPENROUTER_API_KEY
+        self.api_key = getattr(config, "EMBEDDING_API_KEY", config.OPENROUTER_API_KEY)
         self.embedding_url = config.OPENROUTER_EMBEDDING_URL
         self.model = config.EMBEDDING_MODEL
 
-        # lazy load JSON cache
         self.cache = None
         self.chunks = []
-        self._vectors_matrix_raw = None          # holds the np.memmap reference
+        self._vectors_matrix_raw = None
         self.vectors_matrix = np.empty((0, 0), dtype=np.float32)
 
-        # ChromaDB references are initially empty and loaded on-demand
         self.chroma_client = None
         self.collection = None
         self.chroma_available = False
 
-        # load binary cache
         if self.matrix_cache_path.exists() and self.chunks_cache_path.exists():
             try:
                 with open(self.chunks_cache_path, "r", encoding="utf-8") as f:
                     self.chunks = json.load(f)
                 self._load_mmap()
-            except Exception as e:
-                logger.warning(f"[RAG] Failed to load numpy binary cache: {e}. Rebuilding...")
-                self._build_binary_cache_from_json()
+            except Exception:
+                logger.warning("failed to load numpy cache, rebuilding")
+                self._build_binary()
         else:
-            self._build_binary_cache_from_json()
+            self._build_binary()
 
         atexit.register(self.cleanup)
 
-    def _ensure_chroma_initialized(self) -> bool:
-        """Lazy load and initialize ChromaDB fallback only when requested."""
+    def _init_chroma(self):
         if hasattr(self, "_chroma_initialized"):
             return self.chroma_available
 
@@ -66,9 +60,8 @@ class RAGEngine:
                 metadata={"hnsw:space": "cosine"}
             )
             self.chroma_available = True
-            logger.info("[RAG] ChromaDB fallback client lazy-loaded successfully.")
         except Exception as e:
-            logger.warning(f"[RAG] Failed to lazy-initialize ChromaDB: {e}")
+            logger.warning(f"failed to load chroma: {e}")
             self.chroma_available = False
         return self.chroma_available
 
@@ -92,96 +85,78 @@ class RAGEngine:
     def cleanup(self):
         self._release_mmap()
 
-    # ── cache I/O ─────────────────────────────────────────────────────────────
-
-    def _build_binary_cache_from_json(self):
-        if self.cache is None:
+    def _build_binary(self):
+        if not self.cache:
             self.cache = self._load_cache()
         self._save_binary_cache()
 
-    # ── manifest I/O ──────────────────────────────────────────────────────────
-
-    def _load_manifest(self) -> dict:
-        """Load source manifest: {filename: {hash, chunks}}."""
+    def _load_manifest(self):
         if self.manifest_path.exists():
             try:
                 with open(self.manifest_path, "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception as e:
-                logger.warning(f"[RAG] Failed to load source manifest: {e}")
+                logger.warning(f"failed to load manifest: {e}")
         return {}
 
-    def _save_manifest(self, manifest: dict):
-        tmp = str(self.manifest_path) + ".tmp.json"
+    def _save_manifest(self, manifest):
+        tmp = f"{self.manifest_path}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
             os.replace(tmp, self.manifest_path)
         except Exception as e:
-            logger.warning(f"[RAG] Failed to save source manifest: {e}")
+            logger.warning(f"failed to save manifest: {e}")
 
-    def _hash_file(self, path: Path) -> str:
-        """SHA-256 of file bytes — cheap change detector."""
+    def _hash_file(self, path):
         h = hashlib.sha256()
         with open(path, "rb") as f:
             for block in iter(lambda: f.read(65536), b""):
                 h.update(block)
         return h.hexdigest()
 
-    def _remove_file_chunks(self, filename: str, manifest: dict):
-        """Purge all chunks for a source file from every store."""
-        old_chunks = manifest.get(filename, {}).get("chunks", [])
-        if not old_chunks:
-            return
-        if self.cache is None:
+    def _remove_chunks(self, filename, manifest):
+        if not self.cache:
             self.cache = self._load_cache()
-        for chunk in old_chunks:
-            self.cache.pop(chunk, None)
-        if self._ensure_chroma_initialized() and self.collection:
-            ids = [hashlib.sha256(c.encode()).hexdigest() for c in old_chunks]
+        
+        prefix = f"{filename}\x00"
+        keys = [k for k in self.cache if k.startswith(prefix)]
+        for k in keys:
+            self.cache.pop(k, None)
+            
+        if self._init_chroma() and self.collection:
             try:
-                self.collection.delete(ids=ids)
+                self.collection.delete(where={"file": filename})
             except Exception as e:
-                logger.warning(f"[RAG] ChromaDB delete failed for {filename}: {e}")
-        logger.info(f"[RAG] Purged {len(old_chunks)} chunks from '{filename}'.")
+                logger.warning(f"chromadb delete failed for {filename}: {e}")
+        logger.info(f"purged chunks for {filename}")
 
     def _load_cache(self):
-        if self.cache_path.exists():
-            size = self.cache_path.stat().st_size
-            if size > _MAX_CACHE_BYTES:
-                logger.error(
-                    f"[RAG] Embedding cache file is {size} bytes — exceeds "
-                    f"{_MAX_CACHE_BYTES} byte limit. Discarding and starting fresh."
-                )
-                return {}
-            try:
-                with open(self.cache_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
-                    logger.error("[RAG] Embedding cache is not a JSON object. Discarding.")
-                    return {}
-                return data
-            except Exception as e:
-                logger.warning(f"[RAG] Warning: Failed to load embedding cache: {e}")
-        return {}
+        p = self.cache_path
+        if not p.exists() or p.stat().st_size > _MAX_CACHE_BYTES:
+            return {}
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"failed to load cache: {e}")
+            return {}
 
     def _save_cache(self):
-        if self.cache is None:
+        if not self.cache:
             return
         try:
             dir_ = self.cache_path.parent
-            with tempfile.NamedTemporaryFile(
-                "w", dir=dir_, delete=False,
-                suffix=".tmp", encoding="utf-8"
-            ) as tmp:
+            with tempfile.NamedTemporaryFile("w", dir=dir_, delete=False, suffix=".tmp", encoding="utf-8") as tmp:
                 json.dump(self.cache, tmp, ensure_ascii=False, indent=2)
                 tmp_path = tmp.name
             os.replace(tmp_path, self.cache_path)
         except Exception as e:
-            logger.warning(f"[RAG] Warning: Failed to save embedding cache: {e}")
+            logger.warning(f"failed to save cache: {e}")
 
     def _save_binary_cache(self):
-        if self.cache is None:
+        if not self.cache:
             return
         try:
             self.chunks = list(self.cache.keys())
@@ -189,39 +164,46 @@ class RAGEngine:
             if vectors:
                 self.matrix_cache_path.parent.mkdir(parents=True, exist_ok=True)
                 matrix = np.array(vectors, dtype=np.float32)
+                
+                # normalize
+                norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+                norms = np.where(norms == 0, 1.0, norms)
+                matrix = matrix / norms
 
                 self._release_mmap()
 
-                tmp_matrix = str(self.matrix_cache_path) + ".tmp.npy"
-                np.save(tmp_matrix, matrix)
-                os.replace(tmp_matrix, self.matrix_cache_path)
+                t_matrix = f"{self.matrix_cache_path}.tmp.npy"
+                np.save(t_matrix, matrix)
+                os.replace(t_matrix, self.matrix_cache_path)
 
-                tmp_chunks = str(self.chunks_cache_path) + ".tmp.json"
-                with open(tmp_chunks, "w", encoding="utf-8") as f:
+                t_chunks = f"{self.chunks_cache_path}.tmp.json"
+                with open(t_chunks, "w", encoding="utf-8") as f:
                     json.dump(self.chunks, f, ensure_ascii=False, indent=2)
-                os.replace(tmp_chunks, self.chunks_cache_path)
+                os.replace(t_chunks, self.chunks_cache_path)
 
-                self._load_mmap()   # re-attach the new file
+                self._load_mmap()
             else:
                 self.vectors_matrix = np.empty((0, 0), dtype=np.float32)
         except Exception as e:
-            logger.warning(f"[RAG] Warning: Failed to save binary cache: {e}")
+            logger.warning(f"failed to save binary cache: {e}")
 
-    # ── embedding API ─────────────────────────────────────────────────────────
+    def _embed_batch(self, texts, input_type="passage"):
+        import time
+        import urllib.error
 
-    def _get_embeddings_batch(self, texts: list[str], input_type: str = "passage") -> list[list]:
         texts = [t.strip() for t in texts if t.strip()]
         if not texts:
             return []
 
         if not self.api_key:
-            raise ValueError("OPENROUTER_API_KEY is not set.")
+            raise ValueError("api key not set")
 
         payload = {
             "model": self.model,
             "input": texts,
             "input_type": input_type
         }
+        # print("DEBUG embed payload:", payload)
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -236,45 +218,93 @@ class RAGEngine:
             method="POST"
         )
 
-        try:
-            response = urllib.request.urlopen(req, context=ssl_context, timeout=60)
-            res_data = json.loads(response.read().decode("utf-8"))
-            if "data" in res_data and len(res_data["data"]) > 0:
-                return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
-            else:
-                raise RuntimeError(f"OpenRouter embedding error: {res_data}")
-        except Exception as e:
-            logger.error(f"[RAG] Batch embedding request failed (type={type(e).__name__}).")
-            raise e
+        tries = 5
+        delay = 3.0
 
-    def _get_embedding(self, text: str, input_type: str = "passage") -> list:
+        for attempt in range(tries):
+            try:
+                time.sleep(1.0)
+                res = urllib.request.urlopen(req, context=ssl_context, timeout=25)
+                res_data = json.loads(res.read().decode())
+                if "data" in res_data and res_data["data"]:
+                    return [item["embedding"] for item in sorted(res_data["data"], key=lambda x: x["index"])]
+                else:
+                    raise RuntimeError(f"error from embed api: {res_data}")
+            except ValueError as e:
+                logger.error(f"config error: {e}")
+                raise e
+            except Exception as e:
+                sleep_time = delay * (2 ** attempt)
+                if isinstance(e, urllib.error.HTTPError):
+                    if e.code == 429:
+                        retry_after = e.headers.get("Retry-After")
+                        if retry_after:
+                            try:
+                                sleep_time = float(retry_after) + 2.0
+                            except ValueError:
+                                pass
+                        logger.warning(f"rate limited, retrying in {sleep_time:.2f}s...")
+                    else:
+                        logger.warning(f"HTTP error {e.code}, retrying in {sleep_time:.2f}s...")
+                else:
+                    logger.warning(f"request failed: {e}, retrying in {sleep_time:.2f}s...")
+                
+                if attempt < tries - 1:
+                    time.sleep(sleep_time)
+                else:
+                    logger.error(f"embedding failed after {tries} attempts: {e}")
+                    raise e
+
+        raise RuntimeError("batch embedding failed")
+
+    def _embed(self, text, input_type="passage"):
         text = text.strip()
         if not text:
             return []
 
         if input_type == "passage":
-            if self.cache is None:
+            if not self.cache:
                 self.cache = self._load_cache()
             if text in self.cache:
                 return self.cache[text]
 
-        vectors = self._get_embeddings_batch([text], input_type=input_type)
+        vectors = self._embed_batch([text], input_type=input_type)
         vector = vectors[0] if vectors else []
 
         if input_type == "passage" and vector:
-            if self.cache is None:
+            if not self.cache:
                 self.cache = self._load_cache()
-            self.cache[text] = vector
+            
+            arr = np.array(vector, dtype=np.float32)
+            mag = np.linalg.norm(arr)
+            if mag > 0:
+                arr = arr / mag
+            self.cache[text] = arr.tolist()
             self._save_cache()
 
         return vector
 
-    # ── text processing ───────────────────────────────────────────────────────
-
-    def _chunk_text(self, text: str, max_words: int = 150) -> list:
+    def _chunk(self, text, filename=None, max_words=150):
         text = text.replace("\u200b", " ")
         for zw in ["\u200c", "\u200d", "\ufeff"]:
             text = text.replace(zw, "")
+
+        if text.startswith("---"):
+            end = text.find("---", 3)
+            if end > -1:
+                text = text[end + 3:].lstrip()
+
+        prefix = ""
+        clean_name = ""
+        if filename:
+            clean_name = filename.rsplit(".", 1)[0].replace("_", " ").title()
+            prefix = f"Document: {clean_name}\n"
+
+        for line in text.splitlines():
+            line_strip = line.strip()
+            if line_strip.startswith("# "):
+                prefix = f"Document: {line_strip.lstrip('# ').strip()}\n"
+                break
 
         paragraphs = text.split("\n\n")
         chunks = []
@@ -282,15 +312,26 @@ class RAGEngine:
             p = p.strip()
             if not p:
                 continue
-            words = p.split()
+
+            chunk_text = p
+            if prefix and not (prefix.strip() in p or (clean_name and clean_name in p)):
+                chunk_text = f"{prefix}{p}"
+
+            words = chunk_text.split()
             if len(words) > max_words:
-                for i in range(0, len(words), max_words):
-                    chunks.append(" ".join(words[i:i + max_words]))
+                body_words = p.split()
+                body_limit = max_words - len(prefix.split())
+                if body_limit <= 0:
+                    body_limit = max_words // 2
+
+                for i in range(0, len(body_words), body_limit):
+                    sub = " ".join(body_words[i:i + body_limit])
+                    chunks.append(f"{prefix}{sub}")
             else:
-                chunks.append(p)
+                chunks.append(chunk_text)
         return chunks
 
-    def extract_text_from_pdf(self, pdf_path: Path) -> str:
+    def _pdf_text(self, pdf_path):
         text = ""
         try:
             import pypdf
@@ -300,192 +341,263 @@ class RAGEngine:
                 if page_text:
                     text += page_text + "\n"
         except ImportError:
-            logger.warning("[RAG] 'pypdf' package not installed.")
+            logger.warning("pypdf not installed")
             text = f"PDF parsing failed: Please install pypdf to read {pdf_path.name}"
         except Exception as e:
-            logger.error(f"[RAG] Error parsing PDF {pdf_path.name}: {e}")
+            logger.error(f"error parsing pdf {pdf_path.name}: {e}")
         return text
 
-    # ── document ingestion ────────────────────────────────────────────────────
-
-    def ingest_documents(self, batch_size: int = 32) -> int:
+    def ingest_documents(self, batch_size=8):
         if not self.documents_dir.exists():
             self.documents_dir.mkdir(parents=True, exist_ok=True)
             return 0
 
-        if self.cache is None:
+        if not self.cache:
             self.cache = self._load_cache()
 
         manifest = self._load_manifest()
 
-        # ── scan current files and hash them ──────────────────────────────────
-        current_files: dict[str, str] = {}  # filename → hash
-        for file_path in self.documents_dir.iterdir():
-            if file_path.is_symlink():
-                logger.warning(f"[RAG] Skipping symlink: {file_path.name}")
+        files = {}
+        for path in self.documents_dir.iterdir():
+            if path.is_symlink():
                 continue
             try:
-                file_path.resolve().relative_to(self.documents_dir.resolve())
+                path.resolve().relative_to(self.documents_dir.resolve())
             except ValueError:
-                logger.warning(f"[RAG] Path traversal detected — skipping: {file_path.name}")
                 continue
-            if file_path.suffix in (".txt", ".pdf", ".md"):
+            if path.suffix in (".txt", ".pdf", ".md", ".json"):
                 try:
-                    current_files[file_path.name] = self._hash_file(file_path)
+                    files[path.name] = self._hash_file(path)
                 except Exception as e:
-                    logger.error(f"[RAG] Could not hash {file_path.name}: {e}")
+                    logger.error(f"could not hash {path.name}: {e}")
 
-        # ── diff against manifest ─────────────────────────────────────────────
-        deleted  = {f for f in manifest if f not in current_files}
-        modified = {f for f in manifest if f in current_files and manifest[f]["hash"] != current_files[f]}
-        added    = {f for f in current_files if f not in manifest}
-        unchanged = set(current_files) - modified - added
-
-        logger.info(
-            f"[RAG] Diff — added: {len(added)}, modified: {len(modified)}, "
-            f"deleted: {len(deleted)}, unchanged: {len(unchanged)}"
-        )
+        deleted = {f for f in manifest if f not in files}
+        modified = {f for f in manifest if f in files and manifest[f]["hash"] != files[f]}
+        added = {f for f in files if f not in manifest}
 
         if not deleted and not modified and not added:
-            logger.info("[RAG] No file changes detected. Skipping reindex.")
+            logger.info("no changes, skipping index")
             return 0
 
-        # ── purge chunks for deleted and modified files ────────────────────────
-        for filename in deleted | modified:
-            self._remove_file_chunks(filename, manifest)
-            manifest.pop(filename, None)
+        for f in deleted | modified:
+            self._remove_chunks(f, manifest)
+            manifest.pop(f, None)
 
-        # ── embed and store chunks for new and modified files ─────────────────
-        new_count = 0
-        chroma_ok = self._ensure_chroma_initialized() and self.collection is not None
+        count = 0
+        chroma_ok = self._init_chroma() and self.collection is not None
 
         for filename in added | modified:
-            file_path = self.documents_dir / filename
-            if not file_path.exists():
+            path = self.documents_dir / filename
+            if not path.exists():
                 continue
 
-            # read content
             try:
-                if file_path.suffix in (".txt", ".md"):
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        raw_chunks = self._chunk_text(f.read())
-                elif file_path.suffix == ".pdf":
-                    raw_chunks = self._chunk_text(self.extract_text_from_pdf(file_path))
+                if path.suffix in (".txt", ".md"):
+                    with open(path, "r", encoding="utf-8") as f:
+                        sub = self._chunk(f.read(), filename=filename)
+                        raw = [(c, filename) for c in sub]
+                elif path.suffix == ".json":
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    raw = []
+                    if isinstance(data, list):
+                        for item in data:
+                            if "source_id" in item and "content" in item:
+                                sid = item["source_id"]
+                                c_str = json.dumps(item["content"]) if isinstance(item["content"], dict) else str(item["content"])
+                                raw.extend([(c, sid) for c in self._chunk(c_str, filename=sid)])
+                            else:
+                                q = item.get("question", "")
+                                a = item.get("answer", "")
+                                if q or a:
+                                    chunk_text = f"Document: {filename.rsplit('.', 1)[0].replace('_', ' ').title()}\nQuestion: {q}\nAnswer: {a}"
+                                    raw.append((chunk_text, filename))
+                    else:
+                        raw.extend([(c, filename) for c in self._chunk(json.dumps(data), filename=filename)])
+                elif path.suffix == ".pdf":
+                    raw = [(c, filename) for c in self._chunk(self._pdf_text(path), filename=filename)]
                 else:
                     continue
             except Exception as e:
-                logger.error(f"[RAG] Error reading {filename}: {e}")
+                logger.error(f"error reading {filename}: {e}")
                 continue
 
-            # embed in batches
-            file_chunks_embedded = []
-            for i in range(0, len(raw_chunks), batch_size):
-                batch = raw_chunks[i: i + batch_size]
+            embedded = []
+            ok = True
+            for i in range(0, len(raw), batch_size):
+                batch = raw[i:i + batch_size]
+                batch_texts = [t[0] for t in batch]
+                batch_sources = [t[1] for t in batch]
                 try:
-                    vectors = self._get_embeddings_batch(batch, input_type="passage")
-                    for chunk, vector in zip(batch, vectors):
-                        self.cache[chunk] = vector
-                        file_chunks_embedded.append(chunk)
-                        new_count += 1
+                    vectors = self._embed_batch(batch_texts, input_type="passage")
+                    for (text, source), vec in zip(batch, vectors):
+                        self.cache[f"{source}\x00{text}"] = vec
+                        embedded.append(text)
+                        count += 1
 
                     if chroma_ok:
-                        ids = [hashlib.sha256(c.encode()).hexdigest() for c in batch]
+                        ids = [hashlib.sha256(f"{s}\x00{t}".encode()).hexdigest() for t, s in zip(batch_texts, batch_sources)]
                         self.collection.add(
                             ids=ids,
                             embeddings=vectors,
-                            documents=batch,
-                            metadatas=[{"source": filename} for _ in batch],
+                            documents=batch_texts,
+                            metadatas=[{"source": s, "file": filename} for s in batch_sources]
                         )
                 except Exception as e:
-                    logger.error(f"[RAG] Batch embed failed for {filename} batch {i // batch_size + 1}: {e}")
+                    logger.error(f"batch embed failed for {filename} batch {i//batch_size}: {e}")
+                    ok = False
 
-            # record in manifest
-            manifest[filename] = {
-                "hash": current_files[filename],
-                "chunks": file_chunks_embedded,
-            }
-            logger.info(f"[RAG] Indexed '{filename}' — {len(file_chunks_embedded)} chunks.")
+            if ok:
+                manifest[filename] = {
+                    "hash": files[filename],
+                    "chunks": embedded
+                }
+                logger.info(f"indexed {filename} ({len(embedded)} chunks)")
+            else:
+                logger.warning(f"failed to fully ingest {filename}")
 
-        # ── rebuild binary cache and persist manifest ─────────────────────────
-        logger.info("[RAG] Rebuilding NumPy matrix cache...")
         self._save_cache()
         self._save_binary_cache()
         self._save_manifest(manifest)
+        return count
 
-        return new_count
-
-    # ── similarity search ─────────────────────────────────────────────────────
-
-    def _compute_cosine(self, matrix: np.ndarray, q_arr: np.ndarray) -> np.ndarray:
-        dot_products = np.dot(matrix, q_arr)
-        mags = np.linalg.norm(matrix, axis=1)
+    def _cosine(self, matrix, q_arr):
         q_mag = np.linalg.norm(q_arr)
         if q_mag == 0:
-            logger.warning("[RAG] Zero-magnitude query vector received.")
-        denominators = mags * q_mag
-        with np.errstate(invalid='ignore', divide='ignore'):
-            return np.where(denominators > 0, dot_products / denominators, 0.0)
+            return np.zeros(len(matrix), dtype=np.float32)
+        return np.dot(matrix, q_arr / q_mag)
 
-    def retrieve_context(self, query: str, top_k: int = 3) -> str:
+    def retrieve_context(self, query, top_k=3):
         query_vector = []
         try:
-            query_vector = self._get_embedding(query, input_type="query")
+            query_vector = self._embed(query, input_type="query")
         except Exception as e:
-            logger.error(f"[RAG] Query embedding failed: {e}.")
+            logger.error(f"query embedding failed: {e}")
 
-        fallback_used = False
+        fallback = not query_vector or len(self.chunks) == 0 or self.vectors_matrix.size == 0 or self.vectors_matrix.ndim < 2
 
-        if not query_vector:
-            fallback_used = True
-        elif len(self.chunks) == 0 or self.vectors_matrix.size == 0 or self.vectors_matrix.ndim < 2:
-            logger.warning("[RAG] NumPy matrix cache is empty or corrupt. Falling back to ChromaDB...")
-            fallback_used = True
-
-        if not fallback_used:
+        if not fallback:
             try:
                 q_arr = np.array(query_vector, dtype=np.float32)
+                if np.linalg.norm(q_arr) == 0:
+                    return ""
 
-                # ponytail: cosine similarity is the standard and only required vector metric here
-                sims = self._compute_cosine(self.vectors_matrix, q_arr)
-                threshold = 0.15
-
+                sims = self._cosine(self.vectors_matrix, q_arr)
                 indices = np.argsort(sims)[::-1]
 
-                top_results = []
+                results = []
                 for idx in indices[:top_k]:
-                    if sims[idx] > threshold:
-                        top_results.append(self.chunks[idx])
+                    if sims[idx] > 0.15:
+                        val = self.chunks[idx]
+                        if "\x00" in val:
+                            val = val.split("\x00", 1)[1]
+                        results.append(val)
 
-                return "\n\n---\n\n".join(top_results)
+                return "\n\n---\n\n".join(results)
             except Exception as e:
-                logger.error(f"[RAG] NumPy similarity search failed: {e}. Falling back to ChromaDB...")
-                fallback_used = True
+                logger.error(f"numpy similarity search failed: {e}")
+                fallback = True
 
-        if fallback_used:
-            if self._ensure_chroma_initialized() and self.collection:
+        if fallback:
+            if self._init_chroma() and self.collection:
                 try:
                     if not query_vector:
-                        query_vector = self._get_embedding(query, input_type="query")
+                        query_vector = self._embed(query, input_type="query")
                     if not query_vector:
-                        logger.error("[RAG] Failed to generate query embedding for fallback.")
                         return ""
 
-                    results = self.collection.query(
+                    res = self.collection.query(
                         query_embeddings=[query_vector],
                         n_results=top_k
                     )
-                    top_results = []
-                    if results and "documents" in results and len(results["documents"]) > 0:
-                        documents = results["documents"][0]
-                        distances = results["distances"][0]
-                        for doc, dist in zip(documents, distances):
+                    results = []
+                    if res and "documents" in res and res["documents"]:
+                        docs = res["documents"][0]
+                        dists = res["distances"][0]
+                        for doc, dist in zip(docs, dists):
                             if dist < 0.85:
-                                top_results.append(doc)
-                    logger.info("[RAG] Context retrieved from ChromaDB fallback.")
-                    return "\n\n---\n\n".join(top_results)
+                                results.append(doc)
+                    return "\n\n---\n\n".join(results)
                 except Exception as ex:
-                    logger.error(f"[RAG] Fallback ChromaDB query failed: {ex}. Returning empty context.")
+                    logger.error(f"chroma query failed: {ex}")
+        return ""
+
+    def retrieve_context_from_file(self, query, filename, top_k=1):
+        query_vector = []
+        try:
+            query_vector = self._embed(query, input_type="query")
+        except Exception as e:
+            logger.error(f"query embedding failed: {e}")
+
+        fallback = not query_vector or len(self.chunks) == 0 or self.vectors_matrix.size == 0 or self.vectors_matrix.ndim < 2
+
+        if not fallback:
+            try:
+                manifest = self._load_manifest()
+                if filename not in manifest or not manifest[filename].get("chunks"):
+                    filepath = self.documents_dir / filename
+                    if filepath.exists():
+                        with open(filepath, "r", encoding="utf-8") as f:
+                            return " ".join(f.read().split()[:400])
                     return ""
-            else:
-                logger.warning("[RAG] ChromaDB fallback unavailable. Returning empty context.")
-                return ""
+
+                prefix = f"{filename}\x00"
+                indices = [i for i, chunk in enumerate(self.chunks) if chunk.startswith(prefix)]
+                if not indices:
+                    return ""
+
+                q_arr = np.array(query_vector, dtype=np.float32)
+                if np.linalg.norm(q_arr) == 0:
+                    return ""
+                    
+                sims = self._cosine(self.vectors_matrix[indices], q_arr)
+                sub_indices = np.argsort(sims)[::-1]
+                
+                results = []
+                for s_idx in sub_indices[:top_k]:
+                    val = self.chunks[indices[s_idx]]
+                    if "\x00" in val:
+                        val = val.split("\x00", 1)[1]
+                    results.append(val)
+
+                return "\n\n---\n\n".join(results)
+            except Exception as e:
+                logger.error(f"numpy file search failed: {e}")
+                fallback = True
+
+        if fallback:
+            if self._init_chroma() and self.collection:
+                try:
+                    if not query_vector:
+                        query_vector = self._embed(query, input_type="query")
+                    if not query_vector:
+                        return ""
+
+                    res = self.collection.query(
+                        query_embeddings=[query_vector],
+                        n_results=top_k,
+                        where={"source": filename}
+                    )
+                    results = []
+                    if res and "documents" in res and res["documents"]:
+                        for doc in res["documents"][0]:
+                            results.append(doc)
+                    if results:
+                        return "\n\n---\n\n".join(results)
+                except Exception as ex:
+                    logger.error(f"fallback chroma query failed: {ex}")
+            
+            filepath = self.documents_dir / filename
+            if filepath.exists():
+                try:
+                    with open(filepath, "r", encoding="utf-8") as f:
+                        return " ".join(f.read().split()[:400])
+                except Exception:
+                    pass
+        return ""
+
+    # compatibility aliases
+    _ensure_chroma_initialized = _init_chroma
+    _get_embedding = _embed
+    _compute_cosine = _cosine
+

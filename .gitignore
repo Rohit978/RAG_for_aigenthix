@@ -13,7 +13,19 @@ data/chunks_list.json
 data/embedding_cache.json
 data/source_manifest.json
 data/chroma_db/
+data/places.json
+data/documents/*
+!data/documents/.gitkeep
 
-# IDE Customizations
-.agents/
-.gemini/
+
+
+# Reports & Summaries
+*.docx
+comparison_report*.md
+evaluation_summary.md
+evaluation_notes.md
+findings.docx
+voice_pipeline_issues.md
+rag_vs_okf_analysis.md
+json_kv_vs_okf_analysis.md
+

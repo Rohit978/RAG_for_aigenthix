@@ -2,6 +2,7 @@ import urllib.request
 import json
 import re
 import logging
+import time
 import config
 from services.rag_engine import RAGEngine
 from services.map_tool import MapTool
@@ -12,12 +13,44 @@ logger = logging.getLogger("receptionist.agent")
 _MAX_FALLBACK_SCAN_LEN = 4000
 
 
-def _sanitise_api_error(exc: Exception) -> str:
-    type_name = type(exc).__name__
+def _sanitise_api_error(exc):
     code = getattr(exc, "code", None)
     if code:
-        return f"HTTP {code} from upstream API ({type_name})"
-    return f"Upstream API error ({type_name})"
+        return f"HTTP {code} from upstream API ({type(exc).__name__})"
+    return f"Upstream API error ({type(exc).__name__})"
+
+
+def _backoff(e, attempt, delay):
+    if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+        detail = ""
+        try:
+            body = json.loads(e.read().decode())
+            detail = body.get("error", {}).get("message", "")
+        except Exception:
+            pass
+
+        t = 0.0
+        if detail:
+            m = re.search(r"try again in\s+(?:(\d+)m)?\s*([\d\.]+)s", detail, re.IGNORECASE)
+            if m:
+                mins, secs = m.groups()
+                t += float(mins) * 60 if mins else 0
+                t += float(secs) if secs else 0
+            else:
+                m2 = re.search(r"try again in\s+([\d\.]+)\s*seconds?", detail, re.IGNORECASE)
+                if m2:
+                    t = float(m2.group(1))
+
+        if t <= 0:
+            ra = e.headers.get("Retry-After")
+            if ra:
+                try:
+                    t = float(ra)
+                except ValueError:
+                    pass
+
+        return (t or delay * (2 ** attempt)) + 2.0
+    return delay * (2 ** attempt)
 
 
 class ReceptionistAgent:
@@ -28,12 +61,8 @@ class ReceptionistAgent:
         self.chat_url = config.OPENROUTER_CHAT_URL
         self.model = config.LLM_MODEL
 
-    def _call_llm(self, messages: list, tools: list = None) -> dict:
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.3
-        }
+    def _call_llm(self, messages, tools=None):
+        payload = {"model": self.model, "messages": messages, "temperature": 0.3}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -41,72 +70,91 @@ class ReceptionistAgent:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:8000"
+            "HTTP-Referer": "http://localhost:8000",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
         }
 
-        req = urllib.request.Request(
-            self.chat_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST"
-        )
+        tries = 5
+        delay = 3.0
 
-        try:
-            response = urllib.request.urlopen(req, context=ssl_context, timeout=25)
-            res_data = json.loads(response.read().decode("utf-8"))
-            if "choices" in res_data and len(res_data["choices"]) > 0:
-                return res_data["choices"][0]["message"]
-            else:
-                raise RuntimeError("OpenRouter returned empty choices list.")
-        except Exception as e:
-            safe_err = _sanitise_api_error(e)
-            logger.error(f"[AGENT] LLM call failed: {safe_err}")
-            raise RuntimeError(safe_err) from e
-
-    def _call_llm_stream(self, messages: list, tools: list = None):
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.3,
-            "stream": True
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:8000"
-        }
-
-        req = urllib.request.Request(
-            self.chat_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST"
-        )
-
-        try:
-            response = urllib.request.urlopen(req, context=ssl_context, timeout=25)
-            for line_bytes in response:
-                line = line_bytes.decode("utf-8").strip()
-                if not line:
+        for attempt in range(tries):
+            try:
+                req = urllib.request.Request(
+                    self.chat_url,
+                    data=json.dumps(payload).encode(),
+                    headers=headers,
+                    method="POST"
+                )
+                time.sleep(1.5)
+                res = urllib.request.urlopen(req, context=ssl_context, timeout=25)
+                data = json.loads(res.read().decode())
+                if data.get("choices"):
+                    return data["choices"][0]["message"]
+                raise RuntimeError("empty choices from API")
+            except Exception as e:
+                if attempt < tries - 1:
+                    t = _backoff(e, attempt, delay)
+                    logger.warning(f"request failed, retrying in {t:.2f}s: {e}")
+                    time.sleep(t)
                     continue
-                if line.startswith("data: "):
-                    data_str = line[6:]
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        yield json.loads(data_str)
-                    except Exception:
-                        continue
-        except Exception as e:
-            safe_err = _sanitise_api_error(e)
-            logger.error(f"[AGENT] LLM streaming call failed: {safe_err}")
-            raise RuntimeError(safe_err) from e
+                raise RuntimeError(_sanitise_api_error(e)) from e
 
-    def _get_map_tool_definition(self) -> list:
+        raise RuntimeError("API failed after all retries")
+
+    def _call_llm_stream(self, messages, tools=None):
+        payload = {"model": self.model, "messages": messages, "temperature": 0.3, "stream": True}
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "http://localhost:8000",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        }
+
+        tries = 5
+        delay = 3.0
+        response = None
+
+        for attempt in range(tries):
+            try:
+                req = urllib.request.Request(
+                    self.chat_url,
+                    data=json.dumps(payload).encode(),
+                    headers=headers,
+                    method="POST"
+                )
+                time.sleep(1.5)
+                response = urllib.request.urlopen(req, context=ssl_context, timeout=25)
+                break
+            except Exception as e:
+                if attempt < tries - 1:
+                    t = _backoff(e, attempt, delay)
+                    logger.warning(f"stream request failed, retrying in {t:.2f}s: {e}")
+                    time.sleep(t)
+                    continue
+                if isinstance(e, urllib.error.HTTPError):
+                    raise RuntimeError(f"HTTP Error {e.code}") from e
+                raise RuntimeError(f"connection error: {e}") from e
+
+        if not response:
+            raise RuntimeError("API failed to connect after all retries")
+
+        for line_bytes in response:
+            line = line_bytes.decode().strip()
+            if not line or not line.startswith("data: "):
+                continue
+            data_str = line[6:]
+            if data_str == "[DONE]":
+                break
+            try:
+                yield json.loads(data_str)
+            except Exception:
+                continue
+
+    def _map_tools(self):
         return [{
             "type": "function",
             "function": {
@@ -121,7 +169,7 @@ class ReceptionistAgent:
                         },
                         "start": {
                             "type": "string",
-                            "description": "The starting point. If not specified by the user, keep it null so we route from the bot's current location."
+                            "description": "The starting point. Only set this if the user explicitly specifies a starting location other than the bot's current location. Keep it null/omitted if the user is starting from the bot's current location."
                         }
                     },
                     "required": ["destination"]
@@ -129,68 +177,99 @@ class ReceptionistAgent:
             }
         }]
 
-    def _parse_text_fallback(self, content: str) -> list | None:
-        snippet = content[:_MAX_FALLBACK_SCAN_LEN]
-
-        match = re.search(
-            r'get_directions\s*\(\s*destination\s*=\s*["\']([^"\'(){\n]{1,200})["\']',
-            snippet,
-        )
-        if not match:
-            return None
-
-        destination = match.group(1).strip()
-        if not destination:
-            return None
-
-        # stable tool_call_id
+    def _parse_text_fallback(self, content):
         import hashlib
-        call_id = "fallback_" + hashlib.md5(destination.encode()).hexdigest()[:8]
+        snippet = content[:_MAX_FALLBACK_SCAN_LEN]
+        m = re.search(r'get_directions\s*\(\s*destination\s*=\s*["\']([^"\'(){\n]{1,200})["\']', snippet)
+        if not m:
+            return None
+        dest = m.group(1).strip()
+        if not dest:
+            return None
+        call_id = "fallback_" + hashlib.md5(dest.encode()).hexdigest()[:8]
+        return [{"id": call_id, "type": "function", "function": {"name": "get_directions", "arguments": json.dumps({"destination": dest, "start": None})}}]
 
-        return [{
-            "id": call_id,
-            "type": "function",
-            "function": {
-                "name": "get_directions",
-                "arguments": json.dumps({
-                    "destination": destination,
-                    "start": None
-                })
-            }
-        }]
+    def _extract_keywords(self, query, context):
+        prompt = (
+            f"You are helping build a multi-pass retrieval query. Your task is to extract search keywords.\n"
+            f"User Query: '{query}'\n"
+            f"Retrieved Context So Far:\n{context[:1200]}\n\n"
+            "Instructions:\n"
+            "1. Check the User Query for any sub-clauses or parts that are NOT answered/covered by the Retrieved Context So Far.\n"
+            "2. If ALL parts of the User Query are already fully answered by the Context, return 'NONE'.\n"
+            "3. Otherwise, generate 5-8 search keywords or short noun phrases targeting the missing or unanswered aspects of the query to help retrieve the correct documents in the next pass.\n"
+            "4. Return ONLY the comma-separated list of keywords, or 'NONE'. No explanation, no intro, no numbering, no other text."
+        )
+        try:
+            res = self._call_llm([{"role": "user", "content": prompt}])
+            kw = re.sub(r"[`*#\n\r]", " ", res.get("content", "")).strip()
+            return kw
+        except Exception as e:
+            logger.error(f"failed to extract keywords: {e}")
+            return ""
 
-    def query_stream(self, user_query: str, bot_lat: float, bot_lon: float):
-        rag_context = self.rag.retrieve_context(user_query, top_k=2)
+    def _get_context(self, query):
+        passes = config.MAX_ITER_PASSES
+        top_k = config.ITER_TOP_K
 
-        system_prompt = (
-            "You are a friendly, helpful, and professional Receptionist. "
-            "Your job is to greet visitors and answer questions about campus, schedules, events, and venues.\n\n"
-            "=== CAMPUS INFORMATION (RAG) ===\n"
-            f"{rag_context if rag_context else 'No specific event/policy documents found in RAG.'}\n\n"
-            "=== OPERATIONAL INSTRUCTIONS ===\n"
-            "1. Answer questions based on the RAG context. If you do not know the answer, politely say so. Do not make up info.\n"
-            f"2. You are running physically on a receptionist kiosk. Your current coordinates are: Lat {bot_lat}, Lon {bot_lon}.\n"
-            "3. If the user asks for directions or how to go somewhere, USE the 'get_directions' tool to calculate the route. "
-            "Do NOT try to guess or describe coordinates yourself; call the tool to get the real path.\n"
-            "4. Keep your responses concise and polite (ideal for Text-to-Speech voice responses, so avoid long lists or complex markdown tables in final speech output).\n"
-            "5. If the retrieved context contains contradictory or conflicting information (e.g., an event is scheduled for a date/room but another update says it is rescheduled or cancelled), explicitly state these contradictions or updates to the user."
+        chunks = []
+        seen = set()
+        current = query
+
+        for n in range(1, passes + 1):
+            raw = self.rag.retrieve_context(current, top_k=top_k)
+            candidates = [c.strip() for c in raw.split("\n\n---\n\n") if c.strip()]
+            new = [c for c in candidates if c not in seen]
+            if not new:
+                break
+
+            for c in new:
+                seen.add(c)
+                chunks.append(c)
+
+            if n < passes:
+                kw = self._extract_keywords(query, "\n\n---\n\n".join(chunks))
+                if not kw or kw.upper().strip() == "NONE":
+                    break
+                next_q = f"{query} {kw}"
+                if next_q == current:
+                    break
+                current = next_q
+
+        return "\n\n---\n\n".join(chunks)
+
+    def query_stream(self, user_query, bot_lat, bot_lon):
+        context = self._get_context(user_query)
+
+        sys_prompt = (
+            "You are a friendly, helpful receptionist at our campus kiosk.\n"
+            "Your main job is to answer questions about campus, events, and venues based on the campus info below.\n\n"
+            "Campus Information:\n"
+            f"{context if context else 'No RAG info found.'}\n\n"
+            "Follow these guidelines closely:\n"
+            "- If the user is just saying hello, making small talk, or thanking you, reply in a natural and friendly way.\n"
+            "- For factual questions, use only the Campus Information provided. If the information isn't in the context, say exactly: "
+            "'I'm sorry, I don't have that information available. Please contact the administration office for more details.'\n"
+            "- Don't make up or guess any facts, dates, room numbers, or schedules not listed in the context.\n"
+            "- If they ask a vague question (e.g. 'the room') and there are multiple matching places, ask them to clarify.\n"
+            "- Your kiosk position is: Lat {bot_lat}, Lon {bot_lon}. If they ask for directions, trigger the 'get_directions' tool. "
+            "Do not try to guess coordinates or explain the path without the tool.\n"
+            "- Keep your response short and neat so it reads well on voice (don't format tables or complex markdown lists).\n"
+            "- If the context has conflicts, tell the user about it."
         )
 
         messages = [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_query}
         ]
 
-        logger.info(f"[AGENT] Processing streaming query ({len(user_query)} chars)...")
-
-        tools = self._get_map_tool_definition()
+        tools = self._map_tools()
         stream = self._call_llm_stream(messages, tools=tools)
 
         tool_calls_accum = {}
         is_tool_call = False
         text_buffer = []
-        buffer_flushed = False
-
+        flushed = False
         response_msg = {"role": "assistant"}
 
         for chunk in stream:
@@ -207,22 +286,21 @@ class ReceptionistAgent:
                         tool_calls_accum[idx] = {
                             "id": tc.get("id"),
                             "type": tc.get("type"),
-                            "function": {
-                                "name": tc.get("function", {}).get("name", ""),
-                                "arguments": ""
-                            }
+                            "function": {"name": tc.get("function", {}).get("name", ""), "arguments": ""}
                         }
                     else:
-                        if "id" in tc and tc["id"]:
+                        if tc.get("id"):
                             tool_calls_accum[idx]["id"] = tc["id"]
-                        if "type" in tc and tc["type"]:
+                        if tc.get("type"):
                             tool_calls_accum[idx]["type"] = tc["type"]
 
                     if "function" in tc:
                         func = tc["function"]
-                        if "name" in func and func["name"]:
-                            tool_calls_accum[idx]["function"]["name"] += func["name"]
-                        if "arguments" in func and func["arguments"]:
+                        cur_name = tool_calls_accum[idx]["function"]["name"]
+                        inc_name = func.get("name", "")
+                        if inc_name and cur_name != inc_name and not cur_name.endswith(inc_name):
+                            tool_calls_accum[idx]["function"]["name"] += inc_name
+                        if func.get("arguments"):
                             tool_calls_accum[idx]["function"]["arguments"] += func["arguments"]
 
             elif "content" in delta and delta["content"]:
@@ -231,22 +309,19 @@ class ReceptionistAgent:
                     continue
 
                 text_buffer.append(content)
-                current_text = "".join(text_buffer)
+                cur_text = "".join(text_buffer)
 
-                if not buffer_flushed:
-                    starts_with_tool_chars = any(
-                        current_text.startswith(prefix)
-                        for prefix in ["get", "g", "`", " ", "\n", "\r", "cl", "co", "ca"]
-                    )
-                    if not starts_with_tool_chars:
-                        yield {"type": "text", "content": current_text}
-                        buffer_flushed = True
-                    elif len(current_text) >= 40:
-                        if "get_directions" in current_text:
+                if not flushed:
+                    starts_suspicious = any(cur_text.startswith(p) for p in ["get", "g", "`", " ", "\n", "\r", "cl", "co", "ca"])
+                    if not starts_suspicious:
+                        yield {"type": "text", "content": cur_text}
+                        flushed = True
+                    elif len(cur_text) >= 40:
+                        if cur_text.strip().startswith("get_directions"):
                             is_tool_call = True
                         else:
-                            yield {"type": "text", "content": current_text}
-                            buffer_flushed = True
+                            yield {"type": "text", "content": cur_text}
+                            flushed = True
                 else:
                     yield {"type": "text", "content": content}
 
@@ -257,119 +332,90 @@ class ReceptionistAgent:
             if tool_calls_accum:
                 tool_calls = list(tool_calls_accum.values())
                 response_msg["tool_calls"] = tool_calls
-            else:
-                if "get_directions" in full_text:
-                    logger.info("[AGENT] Native tool-call not found in stream, attempting text fallback...")
-                    tool_calls = self._parse_text_fallback(full_text)
-                    if tool_calls:
-                        response_msg["content"] = full_text
-                        response_msg["tool_calls"] = tool_calls
+            elif full_text.strip().startswith("get_directions"):
+                tool_calls = self._parse_text_fallback(full_text)
+                if tool_calls:
+                    response_msg["content"] = full_text
+                    response_msg["tool_calls"] = tool_calls
         else:
-            if not buffer_flushed and full_text:
+            if not flushed and full_text:
                 yield {"type": "text", "content": full_text}
 
         if tool_calls:
-            tool_call = tool_calls[0]
-            func_name = tool_call["function"]["name"]
-            arguments = json.loads(tool_call["function"]["arguments"])
+            tc = tool_calls[0]
+            func_name = tc["function"]["name"]
+            args = json.loads(tc["function"]["arguments"])
+            tc_id = tc.get("id") or "call_unknown"
 
-            tool_call_id = tool_call.get("id") or "call_unknown"
+            if func_name != "get_directions":
+                logger.warning(f"unknown tool triggered: {func_name}")
+                yield {"type": "text", "content": f"I'm sorry, but I encountered an internal configuration issue. The system attempted to invoke the tool '{func_name}' which is not supported."}
+                return
 
-            logger.info(f"[AGENT] Tool triggered: {func_name}({arguments})")
+            end = self.map.resolve_landmark(args.get("destination"))
+            if not end:
+                yield {"type": "text", "content": f"I'd love to guide you, but I couldn't find the location of '{args.get('destination')}' in our campus records."}
+                return
 
-            if func_name == "get_directions":
-                dest_query = arguments.get("destination")
-                start_query = arguments.get("start")
+            s_lat, s_lon = bot_lat, bot_lon
+            s_name = "Reception Bot Location"
 
-                end_landmark = self.map.resolve_landmark(dest_query)
-                if not end_landmark:
-                    yield {
-                        "type": "text",
-                        "content": f"I'd love to guide you, but I couldn't find the location of '{dest_query}' in our campus records."
-                    }
-                    return
+            start_q = args.get("start")
+            if start_q and start_q.strip().lower() not in ("null", "none", ""):
+                s_lm = self.map.resolve_landmark(start_q)
+                if s_lm:
+                    s_lat, s_lon, s_name = s_lm["lat"], s_lm["lon"], s_lm["name"]
+                else:
+                    logger.warning(f"start landmark '{start_q}' not found, using bot coords")
 
-                start_lat, start_lon = bot_lat, bot_lon
-                start_name = "Reception Bot Location"
+            route = self.map.get_route(start_lat=s_lat, start_lon=s_lon, end_lat=end["lat"], end_lon=end["lon"])
 
-                if start_query:
-                    start_landmark = self.map.resolve_landmark(start_query)
-                    if start_landmark:
-                        start_lat = start_landmark["lat"]
-                        start_lon = start_landmark["lon"]
-                        start_name = start_landmark["name"]
-                    else:
-                        logger.warning(
-                            f"[AGENT] Start landmark '{start_query}' not resolved. "
-                            "Defaulting to bot coordinates."
-                        )
+            if not route or not route.get("success"):
+                err = route.get("error", "routing error") if route else "routing error"
+                yield {"type": "text", "content": f"I resolved the coordinates for {end['name']}, but routing failed: {err}."}
+                return
 
-                route_result = self.map.get_route(
-                    start_lat=start_lat, start_lon=start_lon,
-                    end_lat=end_landmark["lat"], end_lon=end_landmark["lon"]
-                )
+            messages.append(response_msg)
+            provider = getattr(self.map, "map_provider", "osm").upper()
+            tool_text = (
+                f"{provider} Route computed successfully:\n"
+                f"Start: {s_name} (Lat: {s_lat}, Lon: {s_lon})\n"
+                f"Destination: {end['name']} (Lat: {end['lat']}, Lon: {end['lon']})\n"
+                f"Distance: {route['distance_m']} meters\n"
+                f"Steps:\n" + "\n".join(f"- {s['instruction']} ({s['distance_m']}m)" for s in route["steps"])
+            )
+            messages.append({"role": "tool", "tool_call_id": tc_id, "name": "get_directions", "content": tool_text})
 
-                if not route_result or not route_result.get("success"):
-                    err_msg = route_result.get("error", "Routing error")
-                    yield {
-                        "type": "text",
-                        "content": f"I resolved the coordinates for {end_landmark['name']}, but routing failed: {err_msg}."
-                    }
-                    return
+            for chunk in self._call_llm_stream(messages):
+                choices = chunk.get("choices", [])
+                if not choices:
+                    continue
+                delta = choices[0].get("delta", {})
+                if delta.get("content"):
+                    yield {"type": "text", "content": delta["content"]}
 
-                logger.info("[AGENT] Routing successful. Prompting LLM to narrate directions...")
-
-                messages.append(response_msg)
-
-                provider = getattr(self.map, "map_provider", "osm").upper()
-                tool_response_text = (
-                    f"{provider} Route computed successfully:\n"
-                    f"Start: {start_name} (Lat: {start_lat}, Lon: {start_lon})\n"
-                    f"Destination: {end_landmark['name']} (Lat: {end_landmark['lat']}, Lon: {end_landmark['lon']})\n"
-                    f"Distance: {route_result['distance_m']} meters\n"
-                    f"Steps:\n" + "\n".join(
-                        f"- {step['instruction']} ({step['distance_m']}m)"
-                        for step in route_result["steps"]
-                    )
-                )
-
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "name": "get_directions",
-                    "content": tool_response_text
-                })
-
-                final_stream = self._call_llm_stream(messages)
-                for chunk in final_stream:
-                    choices = chunk.get("choices", [])
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta", {})
-                    if "content" in delta and delta["content"]:
-                        yield {"type": "text", "content": delta["content"]}
-
-                yield {
-                    "type": "meta",
-                    "route_meta": {
-                        "start_name": start_name,
-                        "destination_name": end_landmark["name"],
-                        "distance_m": route_result["distance_m"],
-                        "duration_s": route_result["duration_s"],
-                        "steps": route_result["steps"]
-                    }
+            yield {
+                "type": "meta",
+                "route_meta": {
+                    "start_name": s_name,
+                    "destination_name": end["name"],
+                    "distance_m": route["distance_m"],
+                    "duration_s": route["duration_s"],
+                    "steps": route["steps"]
                 }
+            }
 
-    def query(self, user_query: str, bot_lat: float, bot_lon: float) -> dict:
-        stream = self.query_stream(user_query, bot_lat, bot_lon)
-        response_text = ""
-        route_meta = None
-        for chunk in stream:
+    def query(self, user_query, bot_lat, bot_lon):
+        text = ""
+        meta = None
+        for chunk in self.query_stream(user_query, bot_lat, bot_lon):
             if chunk["type"] == "text":
-                response_text += chunk["content"]
+                text += chunk["content"]
             elif chunk["type"] == "meta":
-                route_meta = chunk["route_meta"]
-        return {
-            "response": response_text,
-            "route_meta": route_meta
-        }
+                meta = chunk["route_meta"]
+        return {"response": text, "route_meta": meta}
+
+    # compat aliases
+    _get_map_tool_definition = _map_tools
+    _retrieve_iterative_context = _get_context
+    _calculate_backoff = staticmethod(_backoff)

@@ -1,53 +1,159 @@
-# Receptionist Core Backend: RAG Pipeline (NumPy / In-Memory)
+# AI receptionist - RAG backend
 
-This folder contains the lightweight, in-memory NumPy implementation of the receptionist RAG backend.
 
-## Performance Metrics
-To profile and measure the performance metrics of this RAG engine (including import speed, initialization latency, RAM utilization, query latency, and storage footprint), run the profiler:
+
+## what it does
+
+- answers questions about campus (rooms, events, schedules, facilities) using your own documents
+- gives turn-by-turn walking directions using OSRM + a local `places.json`
+- streams responses token-by-token so the kiosk feels snappy
+- auto-reindexes when files in `data/documents/` change (no restart needed)
+- voice endpoints: upload audio → transcription → agent → TTS (local whisper or openrouter)
+
+---
+
+## setup
+
+**1. clone and install**
 
 ```bash
-# Navigate to this folder
+git clone <repo-url>
 cd RAG_Pipeline
-
-# Run the profiler
-python profile_pipeline.py
+pip install -r requirements.txt
 ```
 
-## Running the Chat CLI
-To interactively chat and test queries with this engine:
+**2. copy and fill in the env file**
+
 ```bash
-python cli_chat.py
+cp .env.example .env
 ```
 
-## Known Issues & Troubleshooting
+the things you actually need to set:
 
-### 1. Nominatim Geocoding Fallback Fails with HTTP 403 Forbidden
-* **Problem**: When requesting directions for landmarks not listed in `places.json`, the geocoder fallback queries OpenStreetMap's Nominatim API. This request fails with `HTTP Error 403: Forbidden`.
-* **Cause**: The default user agent configured in `config.py` (`"Receptionist/1.0 (contact@example.com)"`) uses a placeholder domain (`example.com`) which is blocklisted by Nominatim's automatic anti-abuse filters.
-* **Solution**: Edit the `USER_AGENT` variable in `config.py` to use a valid, unique user agent string (e.g., using a real contact email address).
+```env
+OPENROUTER_API_KEY=sk-or-...        # required — used for embeddings + LLM
+USER_AGENT=MyBot/1.0 (you@email.com) # required — nominatim will 403 without a real email
+DEFAULT_CAMPUS_CITY=Noida            # used to help geocode local landmarks
+DEFAULT_BOT_LAT=28.61460
+DEFAULT_BOT_LON=77.35820
+```
 
+everything else has sane defaults. `API_KEY` can be left blank for local dev (disables auth).
 
+**3. drop your documents in**
 
-## The Bot is Modular
+put `.txt`, `.pdf`, `.md`, or `.json` files into `data/documents/`. the engine picks them up on startup and re-ingests on change.
 
-### 1. Swapping LLM and Embedding Models
-We can switch the Language Model or the Embedding Model by simply updating the `.env` file. The backend uses [OpenRouter](https://openrouter.ai/), which provides access to dozens of different models through a unified API.
+**4. add your campus landmarks**
 
-Update the following variables in your `.env`:
+create `data/places.json` (this file is gitignored — you maintain it locally):
+
+```json
+{
+  "canteen": {"name": "Main Canteen", "lat": 28.6147, "lon": 77.3582},
+  "library":  {"name": "Central Library", "lat": 28.6150, "lon": 77.3579}
+}
+```
+
+---
+
+## running
+
+```bash
+python main.py
+```
+
+server starts at `http://localhost:8000`. swagger docs at `/docs`.
+
+to run with voice pipeline disabled (faster startup, no whisper download):
+
+```env
+VOICE_ENABLED=false
+```
+
+---
+
+## endpoints
+
+| endpoint | what it does |
+|---|---|
+| `POST /query` | text query → JSON response |
+| `POST /query_stream` | text query → NDJSON stream |
+| `POST /reindex` | manually trigger document re-ingestion |
+| `GET /health` | quick status check |
+| `POST /voice/transcribe` | wav file → transcript |
+| `POST /voice/synthesize` | text → wav |
+| `POST /voice/query` | wav → transcript → agent → wav (full pipeline) |
+
+all endpoints accept `X-API-Key` header if you set `API_KEY` in `.env`.
+
+---
+
+## swapping models
+
+everything goes through [OpenRouter](https://openrouter.ai/) — just change these in `.env`:
+
 ```env
 LLM_MODEL=openai/gpt-oss-20b
-
-# Change the Embedding Model
 EMBEDDING_MODEL=nvidia/llama-nemotron-embed-vl-1b-v2:free
 ```
 
-### 2. Changing the Campus Data
-The bot's knowledge base and landmarks are completely data-driven:
-* **Documents**: Add, remove, or modify `.txt` or `.pdf` files in the `data/documents/` folder. The RAG engine will automatically ingest them.
-* **Landmarks**: Update the `data/places.json` file to define new locations, gates, and buildings with their corresponding latitude and longitude coordinates.
+---
 
-### 3. Updating APIs and Fallbacks
-If we want to use different routing or geocoding services, we can update the URLs and default coordinates in `config.py` and `.env`.
-* Routing is handled via the `OSRM_FOOT_URL` in `config.py`.
-* Fallback geocoding is handled via the `NOMINATIM_URL` in `config.py`.
-* Default campus city and bot coordinates can be configured via `DEFAULT_CAMPUS_CITY`, `DEFAULT_BOT_LAT`, and `DEFAULT_BOT_LON` in our `.env` file.
+
+## troubleshooting
+
+**nominatim returning 403**
+your `USER_AGENT` in `.env` needs a real contact email. `example.com` is blocklisted.
+
+```env
+USER_AGENT=MyKioskBot/1.0 (yourname@yourdomain.com)
+```
+
+**embeddings not loading / numpy cache empty**
+delete `data/vectors_matrix.npy`, `data/chunks_list.json`, `data/source_manifest.json` and restart — it'll rebuild from `data/embedding_cache.json`.
+
+**voice endpoints returning 503**
+set `VOICE_ENABLED=true` and make sure `whisper`, `soundfile`, `scipy`, and `noisereduce` are installed.
+
+**query timing out**
+bump `QUERY_TIMEOUT_S` in `.env`. default is 30s.
+
+---
+
+## dev / testing
+
+```bash
+# sanity check the whole pipeline (no server needed)
+python scratch/pipeline_healthcheck.py
+
+# interactive RAG search to see what chunks are being retrieved
+python scratch/test_rag.py
+```
+
+---
+
+## structure
+
+```
+RAG_Pipeline/
+├── main.py                  # fastapi app + all endpoints
+├── config.py                # loads .env, defines all paths/settings
+├── requirements.txt
+├── .env.example
+├── services/
+│   ├── rag_engine.py        # embedding, chunking, numpy similarity search
+│   ├── agent.py             # LLM agent + tool calling + streaming
+│   ├── map_tool.py          # landmark lookup + OSRM routing
+│   ├── ssl_utils.py         # shared SSL context
+│   ├── asr.py               # local whisper wrapper
+│   ├── tts.py               # local TTS wrapper
+│   ├── noise_cancellation.py
+│   └── voice_pipeline.py
+├── data/
+│   ├── documents/           # drop your docs here
+│   └── places.json          # campus landmark map (gitignored)
+└── scratch/
+    ├── pipeline_healthcheck.py
+    └── test_rag.py
+```

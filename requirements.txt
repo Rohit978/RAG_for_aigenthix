@@ -12,3 +12,17 @@ pypdf>=4.0.0
 certifi>=2024.2.2
 
 slowapi>=0.1.9
+
+# Voice pipeline (ASR + TTS)
+# Set VOICE_ENABLED=false in .env to skip loading these models at runtime.
+openai-whisper>=20231117
+pyaudio>=0.2.14
+webrtcvad>=2.0.10
+TTS>=0.22.0
+sounddevice>=0.4.6
+soundfile>=0.12.1
+scipy>=1.13.0
+noisereduce>=3.0.2
+requests>=2.31.0
+pyttsx3>=2.90
+
